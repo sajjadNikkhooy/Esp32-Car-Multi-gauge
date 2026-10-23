@@ -1,0 +1,747 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+
+// =============================
+// Define Constants
+// =============================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+// Voltage Calibration
+const float VOLTAGE_CALIBRATION = 1.026;
+
+// Fan Control Temperature Values
+const int FAN_ON_TEMP = 88;
+const int FAN_OFF_TEMP = 83;
+
+// Default Alarm Values
+const int DEFAULT_TEMP_ALARM = 92;
+const float DEFAULT_LOW_VOLT_ALARM = 11.5;
+
+// Time Intervals
+const unsigned long BUTTON_HOLD_TIME = 2000;
+const unsigned long RESET_HOLD_TIME = 5000;
+const unsigned long SAVE_INTERVAL = 60000;
+const unsigned long ENGINE_TIMER_INTERVAL = 60000;
+const unsigned long RPM_CALC_INTERVAL = 1000;
+
+// =============================
+// GPIO Pin Definitions
+// =============================
+const int PIN_FAN_RELAY = 18;
+const int PIN_BUZZER = 26;
+const int PIN_BUTTON = 27;
+const int PIN_VOLTAGE = 35;
+const int PIN_NTC = 34;
+const int PIN_RPM = 32;
+
+// =============================
+// Display Variables
+// =============================
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// Current Display Page: 0=Temperature, 1=Voltage, 2=RPM, 3=Engine Hours
+int currentPage = 0;
+
+// =============================
+// Temperature Sensor Variables
+// =============================
+const int NTC_ADC_TABLE[] = {460, 310, 200, 158, 117, 87, 58, 39, 21};
+const float NTC_TEMP_TABLE[] = {50, 60, 70, 75, 80, 85, 90, 95, 97};
+float tempLookupTable[4096];
+
+float filteredTemp = 25.0;
+int displayTemp = 25;
+
+// =============================
+// Battery Voltage Variables
+// =============================
+float batteryVoltage = 0.0;
+
+// =============================
+// Fan Control Variables
+// =============================
+bool fanState = false;
+bool lastButtonState = HIGH;
+
+// =============================
+// Alarm Variables
+// =============================
+bool tempAlarmActive = false;
+bool voltAlarmActive = false;
+bool lowVoltAlarmActive = false;
+
+// Adjustable Alarm Values
+int tempAlarmValue = 92;
+float lowVoltAlarmValue = 11.5;
+
+// Alarm Setting Mode
+bool tempSettingMode = false;
+bool voltSettingMode = false;
+
+// =============================
+// Buzzer Variables
+// =============================
+const int BUZZER_FREQUENCY = 2500;
+bool blinkState = true;
+unsigned long blinkTimer = 0;
+const unsigned long BLINK_INTERVAL = 400;
+
+// =============================
+// Button Variables
+// =============================
+unsigned long buttonPressTime = 0;
+bool buttonHeld = false;
+
+// =============================
+// Engine RPM Variables
+// =============================
+volatile unsigned long pulseCount = 0;
+unsigned long rpmTimer = 0;
+int engineRPM = 0;
+
+// =============================
+// Engine Hours Variables
+// =============================
+unsigned long startMillis = 0;
+unsigned long engineHours = 0;
+unsigned int engineMinutes = 0;
+unsigned int engineSeconds = 0;
+
+unsigned long totalSeconds = 0;
+unsigned long lastSaveTime = 0;
+unsigned long lastEngineTimer = 0;
+
+// =============================
+// Preferences Storage
+// =============================
+Preferences preferences;
+
+// =============================
+// Build Temperature Lookup Table from ADC to Temperature
+// =============================
+void buildTemperatureLookupTable()
+{
+  for (int adcValue = 0; adcValue < 4096; adcValue++)
+  {
+    float temperature = 0;
+
+    // Upper range (low temperature - high resistance)
+    if (adcValue >= 460)
+    {
+      temperature = 25.0 + (880.0 - adcValue) * 25.0 / (880.0 - 460.0);
+
+      if (temperature < 0)
+        temperature = 0;
+      if (temperature > 50)
+        temperature = 50;
+    }
+    // Lower range (high temperature - low resistance)
+    else if (adcValue <= 21)
+    {
+      temperature = 97;
+    }
+    // Middle range (linear interpolation)
+    else
+    {
+      for (int i = 0; i < 8; i++)
+      {
+        if (adcValue <= NTC_ADC_TABLE[i] && adcValue >= NTC_ADC_TABLE[i + 1])
+        {
+          temperature =
+            NTC_TEMP_TABLE[i] +
+            (float)(NTC_ADC_TABLE[i] - adcValue) *
+            (NTC_TEMP_TABLE[i + 1] - NTC_TEMP_TABLE[i]) /
+            (NTC_ADC_TABLE[i] - NTC_ADC_TABLE[i + 1]);
+          break;
+        }
+      }
+    }
+
+    tempLookupTable[adcValue] = temperature;
+  }
+}
+
+// =============================
+// Read Temperature Sensor ADC (Averaged)
+// =============================
+int readTemperatureADC()
+{
+  long sum = 0;
+
+  for (int i = 0; i < 64; i++)
+  {
+    sum += analogRead(PIN_NTC);
+  }
+
+  return sum / 64;
+}
+
+// =============================
+// Read Battery Voltage
+// =============================
+float readBatteryVoltage()
+{
+  long sum = 0;
+
+  for (int i = 0; i < 64; i++)
+  {
+    sum += analogRead(PIN_VOLTAGE);
+  }
+
+  float adcValue = sum / 64.0;
+
+  // Convert ADC to voltage divider output
+  float vout = adcValue * 3.3 / 4095.0;
+
+  // Convert to actual voltage (1:5 voltage divider)
+  float vin = vout * 5.0;
+
+  // Apply calibration
+  return vin * VOLTAGE_CALIBRATION;
+}
+
+// =============================
+// RPM Pulse Interrupt Handler
+// =============================
+void IRAM_ATTR handleRPMPulse()
+{
+  pulseCount++;
+}
+
+// =============================
+// Buzzer Beep Function
+// =============================
+void buzzerBeep(int frequency, int duration)
+{
+  tone(PIN_BUZZER, frequency, duration);
+}
+
+// =============================
+// Update Fan Control
+// =============================
+void updateFanControl()
+{
+  // Turn on fan
+  if (!fanState && displayTemp >= FAN_ON_TEMP)
+  {
+    fanState = true;
+    Serial.println(">>> FAN TURNED ON <<<");
+  }
+
+  // Turn off fan
+  if (fanState && displayTemp <= FAN_OFF_TEMP)
+  {
+    fanState = false;
+    Serial.println(">>> FAN TURNED OFF <<<");
+  }
+
+  // Send command to relay (LOW = on, HIGH = off)
+  digitalWrite(PIN_FAN_RELAY, fanState ? LOW : HIGH);
+}
+
+// =============================
+// Update All Alarms
+// =============================
+void updateAlarms()
+{
+  // ---------- Temperature Alarm ----------
+  if (!tempAlarmActive && displayTemp >= tempAlarmValue)
+    tempAlarmActive = true;
+
+  if (tempAlarmActive && displayTemp <= tempAlarmValue - 3)
+    tempAlarmActive = false;
+
+  // ---------- High Voltage Alarm ----------
+  if (!voltAlarmActive && batteryVoltage >= 14.5)
+    voltAlarmActive = true;
+
+  if (voltAlarmActive && batteryVoltage <= 14.2)
+    voltAlarmActive = false;
+
+  // ---------- Low Voltage Alarm ----------
+  if (!lowVoltAlarmActive && batteryVoltage <= lowVoltAlarmValue)
+    lowVoltAlarmActive = true;
+
+  if (lowVoltAlarmActive && batteryVoltage >= lowVoltAlarmValue + 0.3)
+    lowVoltAlarmActive = false;
+}
+
+// =============================
+// Control Buzzer
+// =============================
+void updateBuzzer()
+{
+  bool anyAlarmActive = tempAlarmActive || voltAlarmActive || lowVoltAlarmActive;
+
+  if (anyAlarmActive)
+  {
+    // Blink buzzer
+    if (millis() - blinkTimer > BLINK_INTERVAL)
+    {
+      blinkTimer = millis();
+      blinkState = !blinkState;
+    }
+
+    if (blinkState)
+      tone(PIN_BUZZER, BUZZER_FREQUENCY);
+    else
+      noTone(PIN_BUZZER);
+  }
+  else
+  {
+    blinkState = true;
+    noTone(PIN_BUZZER);
+  }
+}
+
+// =============================
+// Handle Button Input
+// =============================
+void handleButton()
+{
+  bool buttonState = digitalRead(PIN_BUTTON);
+
+  // Button press started
+  if (buttonState == LOW && lastButtonState == HIGH)
+  {
+    buttonPressTime = millis();
+    buttonHeld = false;
+  }
+
+  // Button held down
+  if (buttonState == LOW && !buttonHeld)
+  {
+    unsigned long pressDuration = millis() - buttonPressTime;
+
+    // Temperature page - adjust temperature alarm
+    if (currentPage == 0 && pressDuration >= BUTTON_HOLD_TIME)
+    {
+      buttonHeld = true;
+
+      if (!tempSettingMode)
+      {
+        tempSettingMode = true;
+        buzzerBeep(2000, 150);
+      }
+      else
+      {
+        tempSettingMode = false;
+        preferences.putInt("tempAlarm", tempAlarmValue);
+        buzzerBeep(2500, 250);
+      }
+    }
+
+    // Voltage page - adjust low voltage alarm
+    if (currentPage == 1 && pressDuration >= BUTTON_HOLD_TIME)
+    {
+      buttonHeld = true;
+
+      if (!voltSettingMode)
+      {
+        voltSettingMode = true;
+        buzzerBeep(2000, 150);
+      }
+      else
+      {
+        voltSettingMode = false;
+        preferences.putFloat("lowVolt", lowVoltAlarmValue);
+        buzzerBeep(2500, 250);
+      }
+    }
+
+    // Engine Hours page - reset engine hours
+    if (currentPage == 3 && pressDuration >= RESET_HOLD_TIME)
+    {
+      buttonHeld = true;
+
+      totalSeconds = 0;
+      preferences.putULong("time", 0);
+
+      buzzerBeep(2500, 300);
+    }
+  }
+
+  // Button released
+  if (buttonState == HIGH && lastButtonState == LOW)
+  {
+    if (!buttonHeld)
+    {
+      // Adjust temperature alarm value
+      if (currentPage == 0 && tempSettingMode)
+      {
+        tempAlarmValue++;
+
+        if (tempAlarmValue > 110)
+          tempAlarmValue = 80;
+
+        buzzerBeep(2000, 50);
+      }
+      // Adjust low voltage alarm value
+      else if (currentPage == 1 && voltSettingMode)
+      {
+        lowVoltAlarmValue += 0.1;
+
+        if (lowVoltAlarmValue > 12.5)
+          lowVoltAlarmValue = 9.5;
+
+        buzzerBeep(2000, 50);
+      }
+      // Switch to next page
+      else
+      {
+        currentPage++;
+
+        if (currentPage > 3)
+          currentPage = 0;
+
+        delay(150);
+      }
+    }
+  }
+
+  lastButtonState = buttonState;
+}
+
+// =============================
+// Display Temperature Page
+// =============================
+void displayTemperaturePage()
+{
+  display.setTextSize(1);
+
+  const char *title = "Water Temperature";
+
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 2);
+  display.print(title);
+
+  char tempStr[5];
+  sprintf(tempStr, "%d", displayTemp);
+
+  display.setTextSize(4);
+
+  display.getTextBounds(tempStr, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+  int y = 20;
+
+  // Display temperature (blink during alarm)
+  if (displayTemp < 92 || blinkState)
+  {
+    display.setCursor(x, y);
+    display.print(tempStr);
+
+    display.setTextSize(2);
+    display.setCursor(x + w + 2, y + 8);
+    display.print("C");
+  }
+
+  display.setTextSize(1);
+
+  // Display fan status
+  if (fanState)
+  {
+    display.setCursor(95, 56);
+    display.print("FAN");
+  }
+
+  // Display temperature alarm value
+  display.setCursor(0, 55);
+  display.print("Alarm:");
+  display.print(tempAlarmValue);
+  display.print("C");
+
+  // Display setting mode indicator
+  if (tempSettingMode)
+  {
+    display.setCursor(78, 55);
+    display.print("SET");
+  }
+}
+
+// =============================
+// Display Voltage Page
+// =============================
+void displayVoltagePage()
+{
+  display.setTextSize(1);
+
+  const char *title = "Battery Voltage";
+
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 2);
+  display.print(title);
+
+  char voltStr[10];
+  dtostrf(batteryVoltage, 4, 1, voltStr);
+
+  display.setTextSize(4);
+
+  display.getTextBounds(voltStr, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+  int y = 20;
+
+  display.setCursor(x, y);
+  display.print(voltStr);
+
+  display.setTextSize(2);
+  display.setCursor(x + w + 2, y + 8);
+  display.print("V");
+
+  display.setTextSize(1);
+
+  // Display low voltage alarm value
+  display.setCursor(0, 55);
+  display.print("Alarm:");
+  display.print(lowVoltAlarmValue, 1);
+  display.print("V");
+
+  // Display setting mode indicator
+  if (voltSettingMode)
+  {
+    display.setCursor(92, 55);
+    display.print("SET");
+  }
+}
+
+// =============================
+// Display Engine RPM Page
+// =============================
+void displayRPMPage()
+{
+  display.setTextSize(1);
+
+  const char *title = "Engine RPM";
+
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 2);
+  display.print(title);
+
+  char rpmStr[10];
+  sprintf(rpmStr, "%d", engineRPM);
+
+  display.setTextSize(3);
+
+  display.getTextBounds(rpmStr, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+  int y = 20;
+
+  display.setCursor(x, y);
+  display.print(rpmStr);
+
+  display.setTextSize(1);
+  display.setCursor((SCREEN_WIDTH - 30) / 2, 50);
+  display.print("RPM");
+}
+
+// =============================
+// Display Engine Hours Page
+// =============================
+void displayEngineHoursPage()
+{
+  display.setTextSize(1);
+
+  const char *title = "Engine Hours";
+
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 2);
+  display.print(title);
+
+  // Convert total seconds to hours, minutes, seconds
+  unsigned long totalHours = totalSeconds / 3600;
+  unsigned int totalMinutes = (totalSeconds % 3600) / 60;
+  unsigned int totalSecs = totalSeconds % 60;
+
+  char timeStr[20];
+  sprintf(timeStr, "%02lu:%02u:%02u", totalHours, totalMinutes, totalSecs);
+
+  display.setTextSize(2);
+
+  display.getTextBounds(timeStr, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 28);
+  display.print(timeStr);
+
+  // Display reset instruction
+  display.setTextSize(1);
+  display.setCursor(5, 55);
+  display.print("Hold 5s to reset");
+}
+
+// =============================
+// Initial Setup
+// =============================
+void setup()
+{
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("\n\n========== Automotive Multi-Gauge System Starting ==========\n");
+
+  // Configure I2C
+  Wire.begin(21, 22);
+
+  // Initialize Display
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C))
+  {
+    Serial.println("ERROR: OLED Display not found!");
+    while (1);
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("Initializing...");
+  display.display();
+
+  // Configure ADC
+  analogReadResolution(12);
+
+  // Build temperature lookup table
+  buildTemperatureLookupTable();
+
+  // Configure GPIO pins
+  pinMode(PIN_FAN_RELAY, OUTPUT);
+  digitalWrite(PIN_FAN_RELAY, HIGH);  // Initial OFF state
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+
+  pinMode(PIN_RPM, INPUT_PULLUP);
+  attachInterrupt(
+    digitalPinToInterrupt(PIN_RPM),
+    handleRPMPulse,
+    FALLING
+  );
+
+  // Initialize Preferences storage
+  preferences.begin("multigauge", false);
+
+  // Load saved values
+  tempAlarmValue = preferences.getInt("tempAlarm", DEFAULT_TEMP_ALARM);
+  lowVoltAlarmValue = preferences.getFloat("lowVolt", DEFAULT_LOW_VOLT_ALARM);
+  totalSeconds = preferences.getULong("time", 0);
+
+  // Start timer
+  startMillis = millis();
+
+  delay(1000);
+
+  display.clearDisplay();
+  display.display();
+
+  Serial.println("System Ready!");
+  Serial.println("========== System Initialization Complete ==========\n");
+}
+
+// =============================
+// Main Loop
+// =============================
+void loop()
+{
+  // ---------- Update engine running time ----------
+  if (millis() - lastSaveTime >= 1000)
+  {
+    lastSaveTime = millis();
+    totalSeconds++;
+  }
+
+  // ---------- Save to EEPROM ----------
+  static unsigned long lastWriteTime = 0;
+
+  if (millis() - lastWriteTime >= SAVE_INTERVAL)
+  {
+    lastWriteTime = millis();
+    preferences.putULong("time", totalSeconds);
+  }
+
+  // ---------- Read sensors ----------
+  int adcValue = readTemperatureADC();
+  adcValue = constrain(adcValue, 0, 4095);
+
+  float rawTemp = tempLookupTable[adcValue];
+  batteryVoltage = readBatteryVoltage();
+
+  // ---------- EMA filter for temperature ----------
+  filteredTemp += 0.05 * (rawTemp - filteredTemp);
+
+  // ---------- Hysteresis for temperature display ----------
+  if (filteredTemp >= displayTemp + 0.6)
+    displayTemp++;
+
+  if (filteredTemp <= displayTemp - 0.6)
+    displayTemp--;
+
+  // ---------- Handle button input ----------
+  handleButton();
+
+  // ---------- Update alarms ----------
+  updateAlarms();
+
+  // ---------- Control buzzer ----------
+  updateBuzzer();
+
+  // ---------- Control fan ----------
+  updateFanControl();
+
+  // ---------- Calculate RPM ----------
+  if (millis() - rpmTimer >= RPM_CALC_INTERVAL)
+  {
+    rpmTimer = millis();
+    engineRPM = pulseCount * 20;  // 20 = (60s / 3s) for 2 pulses per revolution
+    pulseCount = 0;
+  }
+
+  // ---------- Display current page ----------
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  switch (currentPage)
+  {
+    case 0:
+      displayTemperaturePage();
+      break;
+    case 1:
+      displayVoltagePage();
+      break;
+    case 2:
+      displayRPMPage();
+      break;
+    case 3:
+      displayEngineHoursPage();
+      break;
+  }
+
+  display.display();
+
+  // ---------- Serial Debug Output ----------
+  Serial.print("Temperature: ");
+  Serial.print(displayTemp);
+  Serial.print("C | Voltage: ");
+  Serial.print(batteryVoltage, 2);
+  Serial.print("V | RPM: ");
+  Serial.print(engineRPM);
+  Serial.print(" | Fan: ");
+  Serial.println(fanState ? "ON" : "OFF");
+
+  delay(50);
+}
